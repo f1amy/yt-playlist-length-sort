@@ -2,7 +2,7 @@
 // @name         YouTube Playlist Video Length Sorter
 // @namespace    https://github.com/f1amy/yt-playlist-length-sort
 // @homepageURL  https://github.com/f1amy/yt-playlist-length-sort
-// @version      2.3.0
+// @version      2.4.0
 // @description  Sort videos on YouTube playlist page by duration ASC or DESC
 // @author       F1amy
 // @downloadURL  https://raw.githubusercontent.com/f1amy/yt-playlist-length-sort/main/ytPlaylistDurationSort.user.js
@@ -19,7 +19,7 @@
 (function() {
     'use strict';
 
-    const VERSION = '2.3.0';
+    const VERSION = '2.4.0';
 
     // ===== CONFIG =====
     const SAVE_SENT_MS  = 3000;  // a drop that moved a video makes YouTube send a save request within this
@@ -71,7 +71,9 @@
     // -------- reading the playlist --------
     // First section = the playlist (excludes "recommended"). Both the classic and the newer layout's section.
     const SEC = ':is(ytd-item-section-renderer, yt-item-section-renderer):first-of-type';
-    const rowEls = () => [...document.querySelectorAll(`${SEC} ytd-playlist-video-renderer`)];
+    // After a save YouTube redraws the list and keeps the rows it no longer needs as [hidden]
+    // spares at the end for a while: they're not part of the playlist and must never be counted.
+    const rowEls = () => [...document.querySelectorAll(`${SEC} ytd-playlist-video-renderer:not([hidden])`)];
 
     // Stable identity that survives YouTube re-rendering the rows after each save.
     // Duplicates (same video added twice) are harmless: identical duration, interchangeable.
@@ -82,7 +84,21 @@
         return m ? m[1] : null;
     };
 
+    // Prefer the duration in the row's data: YouTube only draws the duration label once a row has
+    // been on screen, so rows loaded from the 2nd page on have no label yet. The data can't be
+    // reached from a userscript manager that isolates scripts from the page; then the label is read
+    // (see renderDurations).
+    const dataSeconds = (row) => {
+        try {
+            const d = (row.polymerController || row).data;
+            const s = d && Number(d.lengthSeconds);
+            return s > 0 ? s : null;
+        } catch (e) { return null; }
+    };
+
     const readSeconds = (row) => {
+        const fromData = dataSeconds(row);
+        if (fromData != null) return fromData;
         let txt = '';
         for (const sel of ['ytd-thumbnail-overlay-time-status-renderer #text', '.badge-shape-wiz__text', 'badge-shape div', 'ytd-thumbnail #text']) {
             const el = row.querySelector(sel);
@@ -93,8 +109,33 @@
         return txt.split(':').reverse().reduce((a, p, i) => a + Number(p) * 60 ** i, 0);
     };
 
+    // A video's duration never changes, but its row is rebuilt after every save in a multi-page
+    // playlist (see reloadAfterSave), label not drawn again: so remember each one once read.
+    const knownSecs = new Map();
+    const secondsOf = (row, id) => {
+        let s = readSeconds(row);
+        if (s == null && id) s = knownSecs.get(id) ?? null;
+        else if (s != null && id) knownSecs.set(id, s);
+        return s;
+    };
+
     // Pair every row with ITS OWN handle so indexes can never cross between two lists.
-    const getEntries = () => rowEls().map(row => ({ row, handle: row.querySelector('yt-icon#reorder'), id: videoId(row), secs: readSeconds(row) }));
+    const getEntries = () => rowEls().map(row => { const id = videoId(row); return { row, handle: row.querySelector('yt-icon#reorder'), id, secs: secondsOf(row, id) }; });
+
+    // Rows whose duration can't be read yet: scroll each into view so YouTube draws its label.
+    // Rows that never get one (Shorts / live / upcoming) are given up on after a short wait.
+    async function renderDurations() {
+        const missing = rowEls().filter(r => secondsOf(r, videoId(r)) == null);
+        for (const row of missing) {
+            if (cancelRequested) break;
+            if (secondsOf(row, videoId(row)) != null) continue; // drawn while scrolling to an earlier one
+            row.scrollIntoView({ block: 'center' });
+            await waitUntil(() => secondsOf(row, videoId(row)) != null, 400);
+        }
+        document.scrollingElement.scrollTop = 0;
+        await sleep(150);
+        return missing.length;
+    }
 
     // All planning, targeting and verification happens in THIS numbering (rows that have a
     // handle), so an unmovable row sitting in between can't make a good move look bad.
@@ -113,12 +154,16 @@
     // continuation item (a spinner) that fetches the next page once it scrolls into view.
     // Keep revealing it until it's gone — a playlist that fits one page needs no waiting.
     // (yt-continuation-item-view-model is the newer layout YouTube shows on some playlists.)
+    // Returns true if there was more than one page to load (see reloadAfterSave).
     const continuation = () => document.querySelector(`${SEC} :is(ytd-continuation-item-renderer, yt-continuation-item-view-model)`);
-    async function loadAll() {
+    async function loadAll(quiet = false) {
         let n = rowEls().length;
+        const multiPage = !!continuation();
         while (continuation() && !cancelRequested) {
-            console.log(`[yt-sort]   ${n} loaded…`);
-            toast(`Loading videos… ${n} so far (don't touch the page)`, 2500);
+            if (!quiet) {
+                console.log(`[yt-sort]   ${n} loaded…`);
+                toast(`Loading videos… ${n} so far (don't touch the page)`, 2500);
+            }
             continuation().scrollIntoView({ block: 'end' });
             const t0 = Date.now();
             while (continuation() && rowEls().length === n && Date.now() - t0 < LOAD_TIMEOUT_MS) await sleep(150);
@@ -130,12 +175,31 @@
         }
         document.scrollingElement.scrollTop = 0;
         await sleep(150);
+        return multiPage;
+    }
+
+    // Since Dec 2026 the reply to every save carries a fresh copy of the playlist's FIRST page, and
+    // YouTube redraws the list from it (in one go, ~0.3 s after the reply): a playlist longer than
+    // one page is cut back to 100 rows plus a continuation, the rest kept only as hidden spares.
+    // Without reloading, every later drag only sees — and only sorts — the first 100 videos. So in
+    // a multi-page playlist, wait for that redraw, then load the remaining pages again. If no redraw
+    // shows up within REDRAW_WAIT_MS (YouTube stopped doing it), the list is used as it is.
+    const REDRAW_WAIT_MS = 5000;
+    const PAGE_SIZE = 100;
+    async function reloadAfterSave(expectedRows) {
+        for (let attempt = 0; attempt < 3 && !cancelRequested; attempt++) {
+            if (!await waitUntil(() => !!continuation(), REDRAW_WAIT_MS)) return;
+            await loadAll(true);
+            if (rowEls().length >= expectedRows && !continuation()) return;
+        }
+        if (!cancelRequested) console.warn(`[yt-sort] Couldn't reload the whole playlist after a save: ${rowEls().length} of ${expectedRows} rows loaded.`);
     }
 
     // -------- watching YouTube's save requests --------
     // Every drop makes YouTube send one edit_playlist request; its reply (~1 s) means the move is
-    // saved. Waiting for that reply instead of a fixed delay is what makes a drag fast. The rows
-    // aren't re-rendered afterwards, so the page is ready for the next drag right away.
+    // saved. Waiting for that reply instead of a fixed delay is what makes a drag fast. In a
+    // playlist that fits one page the page is ready for the next drag right away; a longer one is
+    // redrawn from its first page and has to be reloaded first (see reloadAfterSave).
     // If fetch can't be wrapped from here (e.g. another userscript manager's sandbox), no request
     // is ever seen and the script falls back to the fixed SETTLE_MS wait.
     const saves = { count: 0, results: [], working: null, restore: null };
@@ -526,10 +590,11 @@
     // -------- [temp]: reorder the page only, nothing is saved --------
     async function sortTemporary(order) {
         await loadAll();
+        await renderDurations();
         const rows = rowEls();
         if (!rows.length) { console.warn('[yt-sort] No videos found. Are you on the playlist page?'); toast('No videos found — are you on a playlist page?', 5000); return; }
 
-        const data = rows.map(el => ({ el, secs: readSeconds(el) }));
+        const data = rows.map(el => ({ el, secs: secondsOf(el, videoId(el)) }));
         const withDur = data.filter(d => d.secs != null);
         const noDur   = data.filter(d => d.secs == null); // shorts/live/unknown go to the end
         withDur.sort((a, b) => order === 'asc' ? a.secs - b.secs : b.secs - a.secs);
@@ -560,13 +625,20 @@
                 live: {},
             };
             const savesBefore = saves.count;
+            const rowsBefore = rowEls().length;
             await dragTo(X, cur[f], xi, f, m.live);
             if (m.live.aborted) {
                 await listQuiet();
                 m.result = { idx: posOf(movableIds(), X.id), ok: null, aborted: true, save: 'none' };
                 return m;
             }
-            const s = await waitForSave(savesBefore, m.live.afterRelease !== xi, X.id, xi);
+            let s = await waitForSave(savesBefore, m.live.afterRelease !== xi, X.id, xi);
+            // (A continuation showing up here means the list WAS redrawn, whatever multiPage says.)
+            if ((multiPage || continuation()) && (s.save === 'ok' || s.save === 'timer')) {
+                const t0 = Date.now();
+                await reloadAfterSave(rowsBefore);
+                s = { ...s, ids: movableIds(), reloadMs: Date.now() - t0 };
+            }
             const idx = posOf(s.ids, X.id);
             const known = idx != null && idx >= 0 && s.ids.length === cur.length;
             m.result = {
@@ -574,7 +646,7 @@
                 delta: known ? idx - f : null,
                 noEffect: m.live.afterHover === xi && idx === xi,
                 save: s.save,
-                rowsAfter: s.ids.length, waitedMs: s.waitedMs,
+                rowsAfter: s.ids.length, waitedMs: s.waitedMs, reloadMs: s.reloadMs,
             };
             return m;
         }
@@ -688,10 +760,13 @@
             }
         }
 
+        let multiPage = false; // longer than one page: reload after each save (see reloadAfterSave)
         try {
             watchSaves();
             guardRealInput(true);
-            await loadAll();
+            // More than one page: either loaded just now, or already loaded before the sort started.
+            multiPage = (await loadAll()) || rowEls().length > PAGE_SIZE;
+            await renderDurations();
 
             const entries = getEntries();
             const withHandle = entries.filter(e => e.handle);
@@ -715,6 +790,7 @@
                 noId: ids.filter(id => !id).length,
                 duplicates: ids.filter((id, k) => id && ids.indexOf(id) !== k).length,
                 minimalMoves: planMoves,
+                multiPage,
             });
             console.log(`[yt-sort] Sorting ${withHandle.length} videos (${ORDER}) — ${planMoves} drag move(s), the minimum. Use the "Stop sorting" menu item to cancel.`);
             toast(`Sorting ${withHandle.length} videos (${ORDER}) — ${planMoves} drag move(s). Keep this tab focused.`, 5000);
